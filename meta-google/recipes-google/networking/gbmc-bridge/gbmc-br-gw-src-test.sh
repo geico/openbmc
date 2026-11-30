@@ -39,11 +39,13 @@ sed_for_test() {
     -e "s#/usr/share/#$TEST_DIR/share/#g" \
     -e "s#/run/#$RUN/#g" \
     -e "s#/var/google/#$TEST_DIR/var/#g" \
+    -e "s#/etc/#$TEST_DIR/etc/#g" \
     "$1" >"$2"
 }
 sed_for_test "$NET_LIB" "$TEST_DIR/share/network/lib.sh" || exit
 sed_for_test "$GBMC_NET_LIB" "$TEST_DIR/share/gbmc-net-lib.sh" || exit
 sed_for_test gbmc-br-lib.sh "$TEST_DIR/share/gbmc-br-lib.sh" || exit
+sed_for_test gbmc-br-from-ra.sh "$TEST_DIR/gbmc-br-from-ra.sh" || exit
 sed_for_test gbmc-br-gw-src.sh.in "$TEST_DIR/gbmc-br-gw-src.sh" || exit
 
 # Normally provided by gbmc-ip-monitor
@@ -65,12 +67,44 @@ gbmc_ip_monitor_idle() {
 gbmc_ip_monitor_timer_cancel() {
   unset 'mock_timers[$1]' 'mock_idle[$1]'
 }
+gbmc_ip_monitor_grace_start() {
+  local -n _grace_start_map="$1"
+  [[ -z ${_grace_start_map["$2"]-} ]] || return 0
+  _grace_start_map["$2"]=$(( MOCK_NOW + $3 ))
+  gbmc_ip_monitor_timer "$4" "$3"
+}
+gbmc_ip_monitor_grace_clear() {
+  local -n _grace_clear_map="$1"
+  unset '_grace_clear_map[$2]'
+}
+gbmc_ip_monitor_grace_expire() {
+  local -n _grace_expire_map="$1"
+  local timer="$2" cb="$3" next='' key
+  for key in "${!_grace_expire_map[@]}"; do
+    local deadline="${_grace_expire_map["$key"]}"
+    if (( deadline <= MOCK_NOW )); then
+      unset '_grace_expire_map[$key]'
+      "$cb" "$key" || true
+    elif [[ -z $next ]] || (( deadline < next )); then
+      next=$deadline
+    fi
+  done
+  if [[ -n $next ]]; then
+    gbmc_ip_monitor_timer "$timer" $(( next - MOCK_NOW ))
+  else
+    gbmc_ip_monitor_timer_cancel "$timer"
+  fi
+}
+systemctl() { :; }
 
+# shellcheck source=meta-google/recipes-google/networking/gbmc-bridge/gbmc-br-from-ra.sh
+source "$TEST_DIR/gbmc-br-from-ra.sh" || exit
 # shellcheck source=meta-google/recipes-google/networking/gbmc-bridge/gbmc-br-gw-src.sh.in
 source "$TEST_DIR/gbmc-br-gw-src.sh" || exit
 
 mock_reloads=0
 gbmc_net_networkd_reload() {
+  rm -f "$GBMC_NET_RELOAD_DIR/networkd/dirty"
   (( ++mock_reloads ))
 }
 gbmc_net_nftables_reload() { :; }
@@ -95,8 +129,9 @@ ip() {
 orig_funcs="$(declare -f)"
 reset_state() {
   eval "$orig_funcs"
-  rm -rf "${RUN:?}" "${TEST_DIR:?}/var"
+  rm -rf "${RUN:?}" "${TEST_DIR:?}/var" "${TEST_DIR:?}/etc"
   mkdir -p "$NETD"
+  mock_reloads=0
   gbmc_br_gw_src_ips=()
   gbmc_br_gw_src_routes=()
   gbmc_br_gw_src_disabled=()
@@ -105,6 +140,23 @@ reset_state() {
   gbmc_br_gw_src_adv_gone=()
   gbmc_br_gw_src_br_routes=()
   gbmc_br_gw_src_br_installed=()
+  gbmc_br_from_ra_init=
+  gbmc_br_from_ra_mac=
+  gbmc_br_from_ra_pfxs=()
+  gbmc_br_from_ra_self_ips=()
+  gbmc_br_from_ra_del_addrs=()
+  # shellcheck disable=SC2034  # grace maps, used by name
+  gbmc_br_from_ra_gone=()
+  gbmc_br_from_ra_prev_addrs=()
+  gbmc_br_from_ra_routes=()
+  # shellcheck disable=SC2034  # grace maps, used by name
+  gbmc_br_from_ra_routes_gone=()
+  gbmc_br_from_ra_prev_routes=()
+  gbmc_br_from_ra_port_carrier=()
+  gbmc_br_gw_tables=()
+  gbmc_br_table_gws=()
+  gbmc_br_from_rule_owners=()
+  gbmc_br_from_rules=()
   primary_ip_from_br=
   mock_route_get=()
   mock_defaults=()
@@ -477,6 +529,196 @@ test_br_update() {
   expect_streq "${gbmc_br_gw_src_br_installed[2090]}" 'fe80::1 2001:db8:1:3:fd02::'
   expect_streq "${gbmc_br_gw_src_br_installed[2001]}" 'fe80::2 2001:db8:1:2:fd02::'
   expect_streq "$primary_ip_from_br" '2001:db8:1:2::2bc0'
+}
+
+test_slaac_vs_non_slaac_pref() {
+  reset_state
+  local route='default via fe80::1 dev front0 metric 800 onlink pref medium'
+  local dyn=$'[Route]\nGateway=fe80::1\nGatewayOnLink=true\nMetric=800\n'
+  write_gw_conf front0 10-gateway-dyn.conf "$dyn"
+  local slaac='2001:db8:1:2:fd00:1122:3344:5566'
+  local nonslaac='2001:db8:1:2:fd02::1'
+
+  # Non-SLAAC is always preferred over :fd00: SLAAC even if SLAAC has lower metric
+  gbmc_br_gw_src_routes=(["$route"]=1)
+  gbmc_br_gw_src_ips=(["$slaac"]=15 ["$nonslaac"]=15)
+  mock_route_get=(
+    ["$slaac"]="2000:: from $slaac via fe80::1 dev front0 metric 700"
+    ["$nonslaac"]="2000:: from $nonslaac via fe80::1 dev front0 metric 800")
+  gbmc_br_gw_src_update
+  [[ ${ip_calls[*]} == *"route change $route src $nonslaac proto static"* ]] || fail
+
+  # SLAAC is still usable as fallback when no non-SLAAC address is available
+  reset_state
+  write_gw_conf front0 10-gateway-dyn.conf "$dyn"
+  gbmc_br_gw_src_routes=(["$route"]=1)
+  gbmc_br_gw_src_ips=(["$slaac"]=15)
+  mock_route_get=(["$slaac"]="2000:: from $slaac via fe80::1 dev front0 metric 800")
+  gbmc_br_gw_src_update
+  [[ ${ip_calls[*]} == *"route change $route src $slaac proto static"* ]] || fail
+
+  # Pending deleted RA SLAAC addresses are ignored before [ADDR] Deleted arrives
+  reset_state
+  write_gw_conf front0 10-gateway-dyn.conf "$dyn"
+  gbmc_br_gw_src_routes=(["$route"]=1)
+  gbmc_br_gw_src_ips=(["$slaac"]=15)
+  gbmc_br_from_ra_del_addrs=(["$slaac"]=1)
+  mock_route_get=(["$slaac"]="2000:: from $slaac via fe80::1 dev front0 metric 800")
+  gbmc_br_gw_src_update
+  expect_keys gbmc_br_gw_src_disabled "$route"
+
+  # Bridge tray source selection also prefers non-SLAAC over SLAAC, with fallback
+  reset_state
+  local src=
+  gbmc_br_gw_src_ips=([2001:db8:1:2:fd00::]=8 ["$nonslaac"]=15)
+  gbmc_br_gw_src_br_src src 2001:db8:1:2::3200 || fail
+  expect_streq "$src" "$nonslaac"
+  gbmc_br_gw_src_ips=(["$slaac"]=15)
+  gbmc_br_gw_src_br_src src 2001:db8:1:2::3200 || fail
+  expect_streq "$src" "$slaac"
+  gbmc_br_from_ra_del_addrs=(["$slaac"]=1)
+  expect_err 1 gbmc_br_gw_src_br_src src 2001:db8:1:2::3200
+
+  # OOB <pfx>::'s own <pfx>:fd00:<eui48> is not mistaken for an NCSI address
+  reset_state
+  local saved_if="$gbmc_br_gw_src_ncsi_if" nic=
+  gbmc_br_gw_src_ncsi_if=ncsi0
+  gbmc_br_gw_src_ips=([2001:db8:0:1::]=5 [2001:db8:0:1:fd00:1122:3344:5566]=15)
+  expect_err 1 gbmc_br_gw_src_nic_dev nic 2001:db8:0:1:fd00:1122:3344:5566
+  gbmc_br_gw_src_nic_dev nic 2001:db8:0:9:fd01::1 || fail
+  expect_streq "$nic" ncsi0
+  gbmc_br_gw_src_ncsi_if="$saved_if"
+
+  # Late /run/ncsi-ips/<intf> registration + [ADDR] add re-enables a disabled
+  # USB NCSI route whose /128 was already present on gbmcbr from persisted IP
+  reset_state
+  local usb_route='default via fe80::2 dev enu1u1 metric 900 onlink pref medium'
+  write_gw_conf enu1u1 10-gateway-dyn.conf $'[Route]\nGateway=fe80::2\nGatewayOnLink=true\nMetric=900\n'
+  gbmc_br_gw_src_routes=(["$usb_route"]=1)
+  gbmc_br_gw_src_ips=([2001:db8:0:9:fd01::]=9)
+  mkdir -p "$RUN/ncsi-ips"
+  echo 2001:db8:0:1:fd01:: >"$RUN/ncsi-ips/eth0"
+  mock_route_get=([2001:db8:0:9:fd01::]='2000:: from 2001:db8:0:9:fd01:: via fe80::1 dev eth0 metric 900')
+  gbmc_br_gw_src_update
+  expect_keys gbmc_br_gw_src_disabled "$usb_route"
+
+  echo 2001:db8:0:9:fd01:: >"$RUN/ncsi-ips/enu1u1"
+  mock_route_get=([2001:db8:0:9:fd01::]='2000:: from 2001:db8:0:9:fd01:: via fe80::2 dev enu1u1 metric 512')
+  change=addr action=add intf=gbmcbr scope=global fam=inet6 flags='' ip=2001:db8:0:9:fd01::
+  gbmc_br_gw_src_hook
+  gbmc_br_gw_src_update
+  expect_keys gbmc_br_gw_src_disabled
+  [[ ${ip_calls[*]} == *"route replace $usb_route src 2001:db8:0:9:fd01:: proto static"* ]] || fail
+}
+
+test_self_slaac_emission() {
+  reset_state
+  local conf="$NETD/00-bmc-gbmcbr.network.d/65-ra-addrs.conf"
+  local slaac='2001:db8:1:2:fd00:aabb:ccdd:eeff'
+
+  # Stale 65-ra-addrs.conf from a previous instance is cleaned up on init
+  write_gw_conf gbmcbr 65-ra-addrs.conf $'[Address]\nAddress=2001:db8:9:9:fd00:aabb:ccdd:eeff/80\n'
+  change=link action=add intf=gbmcbr mac=aa:bb:cc:dd:ee:ff
+  gbmc_br_from_ra_hook
+  change=init
+  gbmc_br_from_ra_hook
+  change=defer
+  gbmc_br_from_ra_hook
+  [[ ${ip_calls[*]} == *'addr del 2001:db8:9:9:fd00:aabb:ccdd:eeff/80 dev gbmcbr'* ]] || fail
+  expect_streq "${gbmc_br_from_ra_del_addrs[2001:db8:9:9:fd00:aabb:ccdd:eeff]-}" 1
+
+  # Adding our own /128 emits our own :fd00:<eui48>/80 without needing a peer RA
+  ip_calls=()
+  change=addr action=add intf=gbmcbr scope=global fam=inet6 flags='' ip=2001:db8:1:2:fd01::
+  gbmc_br_from_ra_hook
+  change=defer
+  gbmc_br_from_ra_hook
+  local cur=
+  IFS= read -r -d '' cur <"$conf" || true
+  [[ $cur == *'RouterDenyList=fe80::a8bb:ccff:fedd:eeff'* ]] || fail
+  [[ $cur == *"Address=$slaac/80"* ]] || fail
+  [[ $cur != *'From=2001:db8:1:2:fd00::/80'* ]] || fail
+  [[ ${ip_calls[*]} == *"addr replace $slaac/80 dev gbmcbr noprefixroute nodad"* ]] || fail
+
+  # Even if a peer RA echoes the same /80, our own prefix stays eligible on front0
+  local route='default via fe80::1 dev front0 metric 800 onlink pref medium'
+  write_gw_conf front0 10-gateway-dyn.conf $'[Route]\nGateway=fe80::1\nGatewayOnLink=true\nMetric=800\n'
+  gbmc_br_from_ra_pfxs=([2001:db8:1:2:fd00::/80]=1)
+  gbmc_br_gw_src_routes=(["$route"]=1)
+  gbmc_br_gw_src_ips=(["$slaac"]=15)
+  mock_route_get=(["$slaac"]="2000:: from $slaac via fe80::1 dev front0 metric 800")
+  gbmc_br_gw_src_update
+  [[ ${ip_calls[*]} == *"route change $route src $slaac proto static"* ]] || fail
+
+  # Expiring the peer RA keeps the SLAAC address while our /128 still exists
+  ip_calls=()
+  change=route action=del route='2001:db8:1:2:fd00::/80 dev gbmcbr proto ra metric 1024'
+  gbmc_br_from_ra_hook
+  MOCK_NOW=$(( MOCK_NOW + GBMC_BR_RA_GRACE ))
+  change=timer timer=from-ra-addr
+  gbmc_br_from_ra_hook
+  expect_keys gbmc_br_from_ra_pfxs
+  IFS= read -r -d '' cur <"$conf" || true
+  [[ $cur == *"Address=$slaac/80"* ]] || fail
+  [[ ${ip_calls[*]} != *"addr del $slaac/80"* ]] || fail
+
+  # Deleting our /128 prunes the SLAAC address and marks it in del_addrs until [ADDR] del
+  change=addr action=del intf=gbmcbr scope=global fam=inet6 flags='' ip=2001:db8:1:2:fd01::
+  gbmc_br_from_ra_hook
+  change=defer
+  gbmc_br_from_ra_hook
+  IFS= read -r -d '' cur <"$conf" || true
+  [[ $cur != *"Address=$slaac/80"* ]] || fail
+  [[ ${ip_calls[*]} == *"addr del $slaac/80 dev gbmcbr"* ]] || fail
+  expect_streq "${gbmc_br_from_ra_del_addrs["$slaac"]-}" 1
+  change=addr action=del intf=gbmcbr scope=global fam=inet6 flags='' ip="$slaac"
+  gbmc_br_from_ra_hook
+  expect_streq "${gbmc_br_from_ra_del_addrs["$slaac"]-unset}" unset
+}
+
+test_runtime_ip_dedup_and_prune() {
+  reset_state
+  local dir="$NETD/00-bmc-gbmcbr.network.d"
+
+  # Shared :fd00::/80 stateless prefix is only emitted in the first slot
+  gbmc_br_set_ip 2001:db8:1:2:fd01:: 2001:db8:1:2:fd02:: || fail
+  local c_static='' c_alt0=''
+  IFS= read -r -d '' c_static <"$dir/50-ip-static.conf" || true
+  IFS= read -r -d '' c_alt0 <"$dir/50-ip-alt0.conf" || true
+  [[ $c_static == *'Address=2001:db8:1:2:fd01::/128'* ]] || fail
+  [[ $c_static == *'Prefix=2001:db8:1:2:fd00::/80'* ]] || fail
+  [[ $c_alt0 == *'Address=2001:db8:1:2:fd02::/128'* ]] || fail
+  [[ $c_alt0 != *'Prefix=2001:db8:1:2:fd00::/80'* ]] || fail
+
+  # Duplicate /128 across ncsi-ra and ONE is suppressed; new ONE IP gets static1
+  gbmc_br_set_runtime_ip ncsi-ra 2001:db8:1:2:fd01:: || fail
+  [ ! -e "$dir/50-ip-ncsi-ra.conf" ] || fail
+  mkdir -p "$RUN/gbmc-br-ips"
+  printf '%s\n' 2001:db8:1:2:fd01:: 2001:db8:1:3:: >"$RUN/gbmc-br-ips/one"
+  gbmc_br_reload_ips || fail
+  [ ! -e "$dir/50-ip-static0.conf" ] || fail
+  [ -e "$dir/50-ip-static1.conf" ] || fail
+
+  # Idempotent reload causes zero networkd reloads
+  local before_reloads="$mock_reloads"
+  gbmc_br_reload_ips || fail
+  expect_numeq "$mock_reloads" "$before_reloads"
+
+  # Shrinking ONE prunes static1 and withdraws its prefixes
+  printf '%s\n' 2001:db8:1:2:fd01:: >"$RUN/gbmc-br-ips/one"
+  gbmc_br_reload_ips || fail
+  [ ! -e "$dir/50-ip-static1.conf" ] || fail
+  [ -e "$dir/45-withdrawn-IPv6RoutePrefix-2001:db8:1:3::_80.conf" ] || fail
+  [ -e "$dir/45-withdrawn-IPv6Prefix-2001:db8:1:3:fd00::_80.conf" ] || fail
+
+  # Clearing static + ONE promotes ncsi-ra seamlessly without withdrawing fd01::/80
+  rm -f "$RUN/gbmc-br-ips/one"
+  gbmc_br_reload_ips || fail
+  gbmc_br_set_ip '' || fail
+  [ ! -e "$dir/50-ip-static.conf" ] || fail
+  [ ! -e "$dir/50-ip-alt0.conf" ] || fail
+  [ -e "$dir/50-ip-ncsi-ra.conf" ] || fail
+  [ ! -e "$dir/45-withdrawn-IPv6RoutePrefix-2001:db8:1:2:fd01::_80.conf" ] || fail
 }
 
 main
