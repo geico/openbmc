@@ -462,9 +462,9 @@ GBMC_INTF_RULE_END_PREF=$(( GBMC_BR_RA_RULE_PREF - 1 ))
 #   1070, 1080, 1090  The head's live uplinks. Below the tray's own cached
 #        routes (1800+) so a head with a live ToR beats a stale cache, above
 #        its own live uplinks (800, 900) so a tray with its own ToR uses it.
-#   1100 A head too old to encode the metric in its advertisement. Above
-#        encoded live head uplinks (1070..1099), below the tray's own cached
-#        routes (1800+) so failover through a legacy head still works.
+#   1100 A head that only sends an unmarked /124 (predating metric encoding).
+#        Above encoded live head uplinks (1070..1099), below the tray's own
+#        cached routes (1800+) so failover through a legacy head still works.
 #   2080, 2090  The head's cached uplinks.
 #   2500 l2br RA routes once the head is advertising, well past every route
 #        through the head (up to 2099) so a tray never prefers l2br to it.
@@ -648,8 +648,19 @@ _gbmc_net_mark_dirty_for_path() {
 }
 
 _gbmc_net_service_is_dirty() {
-  [[ -e $GBMC_NET_RELOAD_DIR/$1/dirty ||
-     -e $GBMC_NET_RELOAD_DIR/$1/running/.dirty ]]
+  local dir="$GBMC_NET_RELOAD_DIR/$1"
+  [[ -e $dir/dirty ]] && return 0
+  [[ -e $dir/running/.dirty ]] || return 1
+  # A live reload runner holds the execution lock while running/.dirty exists,
+  # so only treat running/.dirty as orphaned when the lock is free and a dirty
+  # marker still exists once acquired.
+  local lfd rc=1
+  { exec {lfd}>"$dir/lock"; } 2>/dev/null || return 1
+  if flock -n "$lfd"; then
+    [[ -e $dir/running/.dirty || -e $dir/dirty ]] && rc=0
+  fi
+  exec {lfd}>&-
+  return "$rc"
 }
 
 # Triggers the reload for any networkd or nftables files among the paths,
