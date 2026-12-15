@@ -14,7 +14,7 @@ DEPENDS = " \
     valijson \
     zlib \
 "
-SRCREV = "baba351b11528500f07fbe84488572ddc6d9cbba"
+SRCREV = "53283bf916b25564818416ec5264749501923684"
 PACKAGECONFIG ??= "ipmi-fru gpio-presence"
 
 PACKAGECONFIG[dts-vpd] = "-Ddevicetree-vpd=true, -Ddevicetree-vpd=false"
@@ -23,7 +23,7 @@ PACKAGECONFIG[ipmi-fru] = "-Dfru-device=true, -Dfru-device=false, i2c-tools"
 PACKAGECONFIG[validate-json] = "\
     -Dvalidate-json=true, \
     -Dvalidate-json=false, \
-    ${PYTHON_PN}-jsonschema-native ${PYTHON_PN}-referencing"
+    ${PYTHON_PN}-jsonschema-native ${PYTHON_PN}-referencing nlohmann-json-native valijson-native"
 PV = "0.1+git${SRCPV}"
 
 SRC_URI = "git://github.com/openbmc/entity-manager.git;branch=master;protocol=https"
