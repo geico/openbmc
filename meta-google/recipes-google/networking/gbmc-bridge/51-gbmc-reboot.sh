@@ -19,6 +19,10 @@ gbmc_reboot_needed=
 
 gbmc_reboot_hook() {
   update_netboot_status "reboot_check" "reboot hook starting" "START"
+  if [ -z "${gbmc_reboot_needed-}" ] && (( ${GBMC_BR_DHCP_HOOK_RC:-0} != 0 )); then
+    update_netboot_status "reboot_check" "Earlier DHCP hook failed (rc=${GBMC_BR_DHCP_HOOK_RC}), aborting before reboot" "FAIL"
+    exit "${GBMC_BR_DHCP_HOOK_RC}"
+  fi
   # We don't always need a warm reset, allow skipping
   if [ -z "${gbmc_reboot_needed-}" ]; then
     update_netboot_status "reboot_check" "Skipping bmc reboot" "SUCCESS"
@@ -26,10 +30,14 @@ gbmc_reboot_hook() {
   fi
   update_netboot_status "reboot_check" "Reboot is needed" "SUCCESS"
 
-  gbmc_br_dhcp_rwfs_sync_ro
   update_netboot_status "reboot" "triggerring bmc reboot" "START"
   update_netboot_status "reboot" "About to reboot" "SUCCESS"
-  reboot -f
+  local rc=0
+  systemctl reboot || rc=$?
+  if (( rc != 0 )); then
+    update_netboot_status "reboot" "Failed to trigger bmc reboot" "FAIL"
+    exit "$rc"
+  fi
   exit 0
 }
 
